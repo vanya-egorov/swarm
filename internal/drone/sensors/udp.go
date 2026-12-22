@@ -13,6 +13,8 @@ import (
 
 // UDPSource принимает кадры только с заданного адреса контроллера выбранного дрона.
 type UDPSource struct {
+	// OnFrame задаётся до Run. Обработчик не должен блокировать приём или менять кадр.
+	OnFrame  func(Frame)
 	conn     *net.UDPConn
 	expected *net.UDPAddr
 	id       uint8
@@ -55,7 +57,7 @@ func (s *UDPSource) Run(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := s.conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+		if err := s.conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
 			return err
 		}
 		n, from, err := s.conn.ReadFromUDP(buffer)
@@ -85,5 +87,8 @@ func (s *UDPSource) Run(ctx context.Context) error {
 		f.ReceivedAt = time.Now()
 		s.frame = &f
 		s.mu.Unlock()
+		if s.OnFrame != nil {
+			s.OnFrame(f)
+		}
 	}
 }

@@ -1,5 +1,6 @@
 """Sensor bridge, motor exchange and configuration of the existing village world."""
 
+import base64
 import json
 import math
 from pathlib import Path
@@ -35,7 +36,13 @@ class SensorTests(unittest.TestCase):
         self.lidar.getVerticalFov.return_value = 0.22
         self.sonar = MagicMock()
         self.sonar.getValue.return_value = 6
-        self.robot.getDevice.side_effect = lambda name: self.lidar if name.startswith("coverage lidar") else self.sonar
+        self.terrain = MagicMock()
+        self.terrain.getHorizontalResolution.return_value = 22
+        self.terrain.getNumberOfLayers.return_value = 22
+        self.terrain.getRangeImage.return_value = [8.125] * 484
+        self.robot.getDevice.side_effect = lambda name: (
+            self.terrain if name == "coverage terrain" else
+            self.lidar if name.startswith("coverage lidar") else self.sonar)
         gps, imu = MagicMock(), MagicMock()
         gps.getValues.return_value = [4, -6, 0.06]
         imu.getRollPitchYaw.return_value = [0.1, 0.2, 0.3]
@@ -51,6 +58,7 @@ class SensorTests(unittest.TestCase):
         self.assertEqual(frame["Pose"]["YawRad"], -0.3)
         self.assertGreaterEqual(frame["Lidar"]["RangesM"][0], 2.5)
         self.assertEqual(len(frame["Sonars"]), 10)
+        self.assertEqual(struct.unpack("<484H", base64.b64decode(frame["TerrainMM"])), (8125,)*484)
         self.assertAlmostEqual(frame["Sonars"][2]["BearingRad"], math.pi / 2)
 
     def test_paused_invalid_and_missing_measurements_never_renew_freshness(self):
@@ -65,9 +73,26 @@ class SensorTests(unittest.TestCase):
         frame = self.bridge.frame()
         self.assertEqual(frame["Lidar"]["RangesM"], [-1] * 576)
 
+    def test_terrain_invalid_values_are_misses(self):
+        self.terrain.getRangeImage.return_value = [math.nan, math.inf, 0.01, 40, 0.125] + [10]*479
+        data = base64.b64decode(self.bridge.frame()["TerrainMM"])
+        self.assertEqual(struct.unpack_from("<5H", data), (0, 0, 0, 0, 125))
+
     def test_network_error_does_not_stop_sitl_physics(self):
         self.socket.sendto.side_effect = OSError("network unavailable")
         self.bridge.publish()
+
+    def test_vertical_sonars_support_eight_metre_takeoff(self):
+        vertical = MagicMock()
+        vertical.getValue.return_value = 12
+        self.bridge.sonars[8:] = [vertical, vertical]
+        frame = self.bridge.frame()
+        for sonar in frame['Sonars'][:8]:
+            self.assertEqual(sonar['MaxRangeM'], 6)
+        for sonar in frame['Sonars'][8:]:
+            self.assertEqual(sonar['MaxRangeM'], 12)
+            self.assertEqual(sonar['RangeM'], 12)
+        self.assertGreater(frame['Sonars'][8]['RangeM'], 8 + 0.5)
 
 
 class ProjectTests(unittest.TestCase):

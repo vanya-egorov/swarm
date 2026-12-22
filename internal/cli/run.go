@@ -49,7 +49,7 @@ func Run(ctx context.Context, args []string, logger *slog.Logger) error {
 		"projectData/run/coordination",
 		"каталог голосов и маркеров задания",
 	)
-	timeout := flags.Duration("heartbeat-timeout", 10*time.Second, "тайм-аут heartbeat")
+	timeout := flags.Duration("heartbeat-timeout", 20*time.Second, "тайм-аут heartbeat")
 	if err := flags.Parse(args); err != nil {
 		return fmt.Errorf("flags: %w", err)
 	}

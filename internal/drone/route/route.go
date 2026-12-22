@@ -64,6 +64,14 @@ type StageCoordinator interface {
 // StageFailureObserver позволяет сообщить об отказе задания до начала посадки.
 type StageFailureObserver interface{ Failed(error) }
 
+// StageLandingObserver получает событие только после успешного LandAndConfirm.
+type StageLandingObserver interface{ Landed() error }
+
+// StageContinuation выполняет дополнительные этапы до штатной посадки и возвращает последний барьер.
+type StageContinuation interface {
+	Continue(context.Context, State, PositionTarget) (int, error)
+}
+
 // RunRouteCheck проверяет весь маршрут до arm и сохраняет посадку при любой ошибке.
 func RunRouteCheck(
 	ctx context.Context,
@@ -190,9 +198,41 @@ func runRouteCheck(
 					}
 				}
 			}
-			return waitForStage(ctx, coordinator, len(targets)+2, positions, states, before, config, current)
+			finalStage := len(targets) + 2
+			if continuation, ok := coordinator.(StageContinuation); ok {
+				var err error
+				finalStage, err = continuation.Continue(ctx, before, current)
+				if err != nil {
+					return err
+				}
+			}
+			return waitForStage(ctx, coordinator, finalStage, positions, states, before, config, current)
+		},
+		func() error {
+			if observer, ok := coordinator.(StageLandingObserver); ok {
+				return observer.Landed()
+			}
+			return nil
 		},
 	)
+}
+
+// RunAirborneStage проходит одну дополнительную цель с теми же проверками и удержанием барьера.
+// before остаётся исходным наземным состоянием: дистанционные ограничения не переносятся к новой точке.
+func RunAirborneStage(ctx context.Context, positions PositionController, states StateReader, before State,
+	config RouteCheckConfig, coordinator StageCoordinator, stage int, current, target PositionTarget) error {
+	if err := target.Validate(); err != nil {
+		return err
+	}
+	if err := waitForStage(ctx, coordinator, stage, positions, states, before, config, current); err != nil {
+		return err
+	}
+	waypointCtx, cancel := context.WithTimeout(ctx, config.WaypointTimeout)
+	defer cancel()
+	if err := followTarget(waypointCtx, positions, states, before, config, target); err != nil {
+		return err
+	}
+	return coordinator.Reached(stage)
 }
 
 func waitForStage(ctx context.Context, coordinator StageCoordinator, stage int, positions PositionController,
@@ -200,9 +240,17 @@ func waitForStage(ctx context.Context, coordinator StageCoordinator, stage int, 
 	if coordinator == nil {
 		return nil
 	}
+	return HoldWhile(ctx, positions, states, before, config, target, func(waitCtx context.Context) error {
+		return coordinator.Wait(waitCtx, stage)
+	})
+}
+
+// HoldWhile продолжает сенсорный контроль и удержание цели во время внешнего ожидания.
+func HoldWhile(ctx context.Context, positions PositionController, states StateReader, before State,
+	config RouteCheckConfig, target PositionTarget, wait func(context.Context) error) error {
 	waitCtx, cancel := context.WithCancel(ctx)
 	done := make(chan error, 1)
-	go func() { done <- coordinator.Wait(waitCtx, stage) }()
+	go func() { done <- wait(waitCtx) }()
 	defer cancel()
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
@@ -311,8 +359,8 @@ func (p PositionTarget) Validate() error {
 	if !coordinates.Finite(p.LatitudeDeg) || math.Abs(p.LatitudeDeg) > 90 || !coordinates.Finite(p.LongitudeDeg) ||
 		math.Abs(p.LongitudeDeg) > 180 ||
 		!coordinates.Finite(p.RelativeAltitudeM) ||
-		p.RelativeAltitudeM < 0.8 ||
-		p.RelativeAltitudeM > 2 {
+		p.RelativeAltitudeM < flightcore.MinTargetAltitudeM ||
+		p.RelativeAltitudeM > flightcore.MaxTargetAltitudeM {
 		return errors.New("invalid position target")
 	}
 	return nil

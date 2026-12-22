@@ -31,7 +31,15 @@ func (s *TelemetrySource) frameTelemetry(frame *gomavlib.EventFrame) model.Telem
 		}
 	case *ardupilotmega.MessageGlobalPositionInt:
 		if s.fromAutopilot(frame) {
-			return decodePosition(frame, msg)
+			position := decodePosition(frame, msg)
+			if s.OnPosition != nil {
+				s.OnPosition(position)
+			}
+			return position
+		}
+	case *ardupilotmega.MessageAttitude:
+		if s.fromAutopilot(frame) && s.OnAttitude != nil {
+			s.OnAttitude(msg.TimeBootMs, float64(msg.Roll), float64(msg.Pitch), float64(msg.Yaw))
 		}
 	case *ardupilotmega.MessageServoOutputRaw:
 		if s.fromAutopilot(frame) {
@@ -51,10 +59,13 @@ func (s *TelemetrySource) heartbeat(frame *gomavlib.EventFrame, msg *ardupilotme
 	s.autopilotComponentID = frame.ComponentID()
 	if s.requestedChannel != frame.Channel || s.requestedComponentID != frame.ComponentID() {
 		s.requestedChannel, s.requestedComponentID = frame.Channel, frame.ComponentID()
-		s.positionRequested, s.servoRequested = false, false
+		s.positionRequested, s.servoRequested, s.attitudeRequested = false, false, false
 	}
 	if !s.positionRequested {
 		s.positionRequested = s.requestStream(frame, ardupilotmega.MAV_DATA_STREAM_POSITION, "position")
+	}
+	if s.OnAttitude != nil && !s.attitudeRequested {
+		s.attitudeRequested = s.requestStream(frame, ardupilotmega.MAV_DATA_STREAM_EXTRA1, "attitude")
 	}
 	if !s.servoRequested {
 		s.servoRequested = s.requestStream(frame, ardupilotmega.MAV_DATA_STREAM_RC_CHANNELS, "servo")

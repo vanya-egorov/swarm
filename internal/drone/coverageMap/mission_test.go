@@ -2,9 +2,11 @@ package coverageMap
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"reflect"
 	"sync"
@@ -80,7 +82,7 @@ func TestPrepareMissionIdentityAndValidation(t *testing.T) {
 			case "swath":
 				c.Coverage.SwathWidthM, c.Coverage.LaneSpacingM = 1, 1
 			case "altitude":
-				c.Coverage.AltitudeM = 5
+				c.Coverage.AltitudeM = 8.01
 			case "limit":
 				c.Route.Flight.MaxDistanceM = 1
 			case "timing":
@@ -157,15 +159,17 @@ func (t missionTransport) Receive(ctx context.Context) (coordination.Message, er
 func (t missionTransport) Close() error { return nil }
 
 type missionFake struct {
-	mu       sync.Mutex
-	id       uint8
-	armed    bool
-	mode     telemetry.FlightMode
-	position route.PositionTarget
-	targets  []route.PositionTarget
-	landed   bool
-	bad      bool
-	blocked  bool
+	mu            sync.Mutex
+	id            uint8
+	armed         bool
+	mode          telemetry.FlightMode
+	position      route.PositionTarget
+	targets       []route.PositionTarget
+	landed        bool
+	bad           bool
+	blocked       bool
+	landGate      <-chan struct{}
+	landRequested bool
 }
 
 func (f *missionFake) Snapshot() telemetry.State {
@@ -199,12 +203,155 @@ func (f *missionFake) Takeoff(_ context.Context, altitude float64) error {
 	f.position.RelativeAltitudeM = altitude
 	return nil
 }
-func (f *missionFake) Land(context.Context) error {
+func (f *missionFake) Land(ctx context.Context) error {
+	f.mu.Lock()
+	f.landRequested = true
+	gate := f.landGate
+	f.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.mode, f.armed, f.landed = telemetry.ModeLand, false, true
 	f.position.RelativeAltitudeM = 0
 	return nil
+}
+
+func TestTwoSurvivorsRecoverOnlyAfterConfirmedLanding(t *testing.T) {
+	config := missionTestConfig()
+	config.RecoverLanded = true
+	config.Route.Flight.MaxDistanceM = 20
+	config.Route.Flight.LandingTimeout = 2 * time.Second
+	config.BarrierTimeout = 3 * time.Second
+	bus := &missionBus{packets: map[uint8]chan coordination.Message{}, isolated: map[uint8]bool{}}
+	fakes := map[uint8]*missionFake{}
+	paths := map[uint8]string{}
+	gate := make(chan struct{})
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	type result struct {
+		id  uint8
+		err error
+	}
+	done := make(chan result, 3)
+	for id := uint8(1); id <= 3; id++ {
+		bus.packets[id] = make(chan coordination.Message, 1024)
+	}
+	for id := uint8(1); id <= 3; id++ {
+		prepared, err := PrepareMission(config, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		position := prepared.ExpectedLaunch
+		position.RelativeAltitudeM = 0
+		f := &missionFake{id: id, mode: telemetry.ModeStabilize, position: position}
+		if id == 2 {
+			f.landGate = gate
+		}
+		fakes[id] = f
+		base := filepath.Join(t.TempDir(), "agent")
+		paths[id] = base + ".flight.coverage.json"
+		runner := MissionRunner{Config: config, SystemID: id, Transport: missionTransport{bus, id},
+			Store: coordination.FileStore{Path: base + ".json"}, StartMarker: base + ".flight",
+			Vehicle: Vehicle{Flight: f, Arming: f, Positions: f, States: f}, Logger: slog.New(slog.DiscardHandler)}
+		go func() { done <- result{id, runner.Run(ctx)} }()
+	}
+	// Отказ на первой точке сохраняет свежую телеметрию, но приводит к штатному LAND.
+	failed := fakes[2]
+	for {
+		failed.mu.Lock()
+		started := len(failed.targets) >= 2
+		if started {
+			failed.blocked = true
+		}
+		requested := failed.landRequested
+		failed.mu.Unlock()
+		if requested {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatal("failed vehicle did not request landing")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// LAND уже запрошен, но аппарат ещё вооружён: чужая полоса должна оставаться закрытой.
+	assertOwnTargets := func() {
+		for _, id := range []uint8{1, 3} {
+			prepared, _ := PrepareMission(config, id)
+			f := fakes[id]
+			f.mu.Lock()
+			for _, target := range f.targets {
+				p := prepared.mapPoint(
+					&telemetry.Position{LatitudeDeg: target.LatitudeDeg, LongitudeDeg: target.LongitudeDeg},
+				)
+				if !inside(p, prepared.Assignment.Area, 0) {
+					t.Errorf("ID %d entered failed strip before landing", id)
+				}
+			}
+			f.mu.Unlock()
+		}
+	}
+	time.Sleep(100 * time.Millisecond)
+	assertOwnTargets()
+	close(gate)
+	for range 3 {
+		select {
+		case got := <-done:
+			if got.id == 2 && got.err == nil {
+				t.Fatal("failed vehicle reported success")
+			}
+			if got.id != 2 && got.err != nil {
+				t.Errorf("survivor %d: %v", got.id, got.err)
+			}
+		case <-ctx.Done():
+			t.Fatal("recovery did not finish")
+		}
+	}
+	var planID string
+	for _, id := range []uint8{1, 3} {
+		data, err := os.ReadFile(paths[id])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var report CoverageReport
+		if err := json.Unmarshal(data, &report); err != nil {
+			t.Fatal(err)
+		}
+		if !report.Complete || report.Summary.Percent != 100 || report.Recovery == nil ||
+			!report.Recovery.LandedConfirmed {
+			t.Fatalf("wrong recovery evidence for %d: %s", id, data)
+		}
+		if planID != "" && planID != report.Recovery.ID {
+			t.Fatal("survivors executed different plans")
+		}
+		planID = report.Recovery.ID
+		own := report.ByVehicle[id]
+		if report.BeforeRecovery == nil {
+			t.Fatal("missing initial coverage baseline")
+		}
+		failedBefore := *report.BeforeRecovery
+		added := 0
+		prepared, _ := PrepareMission(config, 2)
+		grid, _ := NewCoverageGrid(config.Area, config.CellSizeM)
+		for i := range grid.Width * grid.Height {
+			c := grid.cell(i)
+			center := Point{(c.Min.NorthM + c.Max.NorthM) / 2, (c.Min.EastM + c.Max.EastM) / 2}
+			if inside(center, prepared.Assignment.Area, 0) && own.Bits[i/8]&(1<<(i%8)) != 0 &&
+				failedBefore.Bits[i/8]&(1<<(i%8)) == 0 {
+				added++
+			}
+		}
+		if added == 0 {
+			t.Fatalf("survivor %d added no coverage to the failed strip", id)
+		}
+		t.Logf("ID %d: landing confirmed; new cells in failed strip: %d; coverage %d/%d (%.0f%%); plan %s",
+			id, added, report.Summary.CoveredCells, report.Summary.TotalCells, report.Summary.Percent, planID)
+	}
 }
 func (f *missionFake) SetPositionTarget(_ context.Context, p route.PositionTarget) error {
 	f.mu.Lock()
@@ -415,5 +562,77 @@ func TestMissingSensorsPreventAutonomousTakeoff(t *testing.T) {
 	}
 	if f.armed || f.landed || len(f.targets) > 0 || f.mode != telemetry.ModeStabilize {
 		t.Fatal("flight commands issued without sensors")
+	}
+}
+
+func TestProgressPublishedWithoutBrowserAndFailedReadinessHasFinalReport(t *testing.T) {
+	config := missionTestConfig()
+	config.Route.Flight.ReadyTimeout = 1800 * time.Millisecond
+	bus := &missionBus{packets: map[uint8]chan coordination.Message{}, isolated: map[uint8]bool{}}
+	for id := uint8(1); id <= 3; id++ {
+		bus.packets[id] = make(chan coordination.Message, 1024)
+	}
+	prepared, err := PrepareMission(config, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := &missionFake{id: 1, mode: telemetry.ModeStabilize, position: prepared.ExpectedLaunch, bad: true}
+	base := filepath.Join(t.TempDir(), "agent.flight")
+	runner := MissionRunner{Config: config, SystemID: 1, Transport: missionTransport{bus, 1},
+		Store: coordination.FileStore{Path: base + ".state"}, StartMarker: base,
+		Vehicle: Vehicle{
+			Flight:    fake,
+			Arming:    fake,
+			Positions: fake,
+			States:    fake,
+		}, Logger: slog.New(slog.DiscardHandler)}
+	done := make(chan error, 1)
+	go func() { done <- runner.Run(context.Background()) }()
+	deadline := time.After(1500 * time.Millisecond)
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	var progress CoverageReport
+wait:
+	for {
+		select {
+		case <-deadline:
+			t.Fatal("progress was not published independently of a browser")
+		case <-ticker.C:
+			data, err := os.ReadFile(base + ".progress.json")
+			if err == nil {
+				if err := json.Unmarshal(data, &progress); err != nil {
+					t.Fatal(err)
+				}
+				break wait
+			}
+		}
+	}
+	if progress.SchemaVersion != 1 || progress.RunID != config.RunID || progress.Summary.CoveredCells != 0 ||
+		progress.Complete {
+		t.Fatalf("planned path was counted or snapshot invalid: %+v", progress)
+	}
+	if err := <-done; !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("wrong readiness failure: %v", err)
+	}
+	data, err := os.ReadFile(base + ".coverage.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var final CoverageReport
+	if err := json.Unmarshal(data, &final); err != nil {
+		t.Fatal(err)
+	}
+	if final.Complete || final.Error == "" || final.Summary.CoveredCells != 0 {
+		t.Fatalf("failed readiness reported success: %+v", final)
+	}
+	if _, err := os.Stat(base); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("no flight should have started")
+	}
+	// A stopped publisher cannot overwrite its last periodic snapshot after return.
+	before, _ := os.ReadFile(base + ".progress.json")
+	time.Sleep(80 * time.Millisecond)
+	after, _ := os.ReadFile(base + ".progress.json")
+	if string(before) != string(after) {
+		t.Fatal("publisher survived mission return")
 	}
 }

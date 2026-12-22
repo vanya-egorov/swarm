@@ -20,6 +20,10 @@ var ErrEventStreamClosed = errors.New("MAVLink stream closed")
 
 // TelemetrySource получает MAVLink по UDP без отправки полётных команд.
 type TelemetrySource struct {
+	// Необязательные получатели данных картографирования, задаются до Next.
+	OnPosition           func(model.Position)
+	OnAttitude           func(bootMS uint32, roll, pitch, yaw float64)
+	attitudeRequested    bool
 	node                 *gomavlib.Node
 	expectedSystemID     uint8
 	autopilotComponentID uint8
@@ -132,14 +136,18 @@ func (s *TelemetrySource) Next(ctx context.Context) (model.Telemetry, error) {
 
 // requestStream запрашивает группу телеметрии и сообщает об успешной отправке.
 func (s *TelemetrySource) requestStream(event *gomavlib.EventFrame, stream common.MAV_DATA_STREAM, name string) bool {
+	rate := uint16(2)
+	if s.OnAttitude != nil && (stream == common.MAV_DATA_STREAM_POSITION || stream == common.MAV_DATA_STREAM_EXTRA1) {
+		rate = 20
+	}
 	err := s.node.WriteMessageTo(event.Channel, &ardupilotmega.MessageRequestDataStream{
 		TargetSystem: event.SystemID(), TargetComponent: event.ComponentID(),
-		ReqStreamId: stream, ReqMessageRate: 2, StartStop: 1,
+		ReqStreamId: stream, ReqMessageRate: rate, StartStop: 1,
 	})
 	if err != nil {
 		s.logger.Warn("stream request failed", "stream", name, "systemId", event.SystemID(), "error", err)
 		return false
 	}
-	s.logger.Info("stream requested", "stream", name, "systemId", event.SystemID(), "rateHz", 2)
+	s.logger.Info("stream requested", "stream", name, "systemId", event.SystemID(), "rateHz", rate)
 	return true
 }

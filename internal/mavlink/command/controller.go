@@ -25,9 +25,9 @@ type CommandConfig struct {
 // DefaultCommandConfig возвращает настройки коротких команд локального SITL.
 func DefaultCommandConfig() CommandConfig {
 	return CommandConfig{
-		Timeout:         10 * time.Second,
-		RetryInterval:   time.Second,
-		HeartbeatMaxAge: 5 * time.Second,
+		Timeout:         20 * time.Second,
+		RetryInterval:   2 * time.Second,
+		HeartbeatMaxAge: 10 * time.Second,
 		MaxAttempts:     3,
 	}
 }

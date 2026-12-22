@@ -27,6 +27,7 @@ type Sonar struct {
 
 // Frame — атомарный снимок сенсоров с отдельным поколением контроллера и часами симуляции.
 type Frame struct {
+	TerrainMM  []byte `json:",omitempty"`
 	Version    int
 	SystemID   uint8
 	Session    string
@@ -54,6 +55,9 @@ func (f Frame) Validate() error {
 		if !finite(v) {
 			return errors.New("invalid sensor pose")
 		}
+	}
+	if len(f.TerrainMM) != 0 && len(f.TerrainMM) != 22*22*2 {
+		return errors.New("invalid terrain image")
 	}
 	l := f.Lidar
 	if l.Resolution < 72 || l.Resolution > 720 || l.Layers < 1 || l.Layers > 8 {
@@ -128,6 +132,7 @@ func clone(f *Frame) *Frame {
 		return nil
 	}
 	copyFrame := *f
+	copyFrame.TerrainMM = append([]byte(nil), f.TerrainMM...)
 	copyFrame.Lidar.RangesM = append([]float64(nil), f.Lidar.RangesM...)
 	copyFrame.Lidar.BearingsRad = append([]float64(nil), f.Lidar.BearingsRad...)
 	copyFrame.Sonars = append([]Sonar(nil), f.Sonars...)

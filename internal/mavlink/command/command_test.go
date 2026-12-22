@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"testing"
@@ -360,23 +361,28 @@ func TestFlightModeConfirmation(t *testing.T) {
 
 func TestTakeoffCommand(t *testing.T) {
 	t.Parallel()
-	controller, writer, reader := newArmingTestLink(t)
-	done := make(chan error, 1)
-	go func() { done <- controller.Takeoff(context.Background(), 1.5) }()
-	command := readFlightCommand(t, reader, common.MAV_CMD_NAV_TAKEOFF)
-	if command.Frame != common.MAV_FRAME_GLOBAL_RELATIVE_ALT || command.Z != 1.5 {
-		t.Fatalf("wrong takeoff altitude/frame: %+v", command)
-	}
-	select {
-	case err := <-done:
-		t.Fatalf("takeoff completed without ACK: %v", err)
-	case <-time.After(30 * time.Millisecond):
-	}
-	if err := writer.Write(&ardupilotmega.MessageCommandAck{Command: common.MAV_CMD_NAV_TAKEOFF, Result: ardupilotmega.MAV_RESULT_ACCEPTED}); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-done; err != nil {
-		t.Fatal(err)
+	for _, altitude := range []float64{1.5, 8} {
+		t.Run(fmt.Sprint(altitude), func(t *testing.T) {
+			t.Parallel()
+			controller, writer, reader := newArmingTestLink(t)
+			done := make(chan error, 1)
+			go func() { done <- controller.Takeoff(context.Background(), altitude) }()
+			command := readFlightCommand(t, reader, common.MAV_CMD_NAV_TAKEOFF)
+			if command.Frame != common.MAV_FRAME_GLOBAL_RELATIVE_ALT || command.Z != float32(altitude) {
+				t.Fatalf("wrong takeoff altitude/frame: %+v", command)
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("takeoff completed without ACK: %v", err)
+			case <-time.After(30 * time.Millisecond):
+			}
+			if err := writer.Write(&ardupilotmega.MessageCommandAck{Command: common.MAV_CMD_NAV_TAKEOFF, Result: ardupilotmega.MAV_RESULT_ACCEPTED}); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 

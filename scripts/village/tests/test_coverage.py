@@ -1,5 +1,6 @@
 """Check dry launches and the geometry read from the existing Webots world."""
 
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -43,6 +44,18 @@ SensorIris {{
             world, mission = root / "worlds/village.wbt", root / "coverage-mission.json"
             world.write_text(ground+drones)
             first = prepare(world, mission)
+            config = json.loads(mission.read_text())
+            navigation = config["Navigation"]
+            self.assertEqual(config['Coverage']['AltitudeM'], 8)
+            self.assertAlmostEqual(config['Area']['Max']['NorthM']-config['Area']['Min']['NorthM'], 100)
+            self.assertAlmostEqual(config['Area']['Max']['EastM']-config['Area']['Min']['EastM'], 100)
+            self.assertEqual(config['CellSizeM'], 2)
+            self.assertEqual(config['MaxLegLengthM'], 5)
+            for i, launch in enumerate(config['Launches']):
+                self.assertAlmostEqual(launch['Position']['NorthM'],
+                                       config['Area']['Min']['NorthM']+(i+0.5)*100/3)
+            self.assertEqual(navigation["SensorMaxAge"], 3_000_000_000)
+            self.assertEqual(navigation["MaxSpeedMS"], 0.125)
             original = world.read_text()
             self.assertIn(ground, original)
             self.assertNotIn("hidden linearVelocity", original)

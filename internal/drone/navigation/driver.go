@@ -72,6 +72,18 @@ func (d *Driver) SetPositionTarget(ctx context.Context, target route.PositionTar
 	return d.positions.SetPositionTarget(ctx, target)
 }
 
+// ResetBounds меняет разрешённую область между этапами, сохраняя калибровку GPS/сенсоров.
+// Новое пространство остаётся неизвестным до наблюдения дальномерами.
+func (d *Driver) ResetBounds(bounds Bounds) error {
+	g, err := NewGrid(bounds, d.config)
+	if err != nil {
+		return err
+	}
+	d.grid = g
+	d.blockedSince = time.Time{}
+	return nil
+}
+
 func (d *Driver) local(latitude, longitude float64) Point {
 	return Point{(latitude - d.origin.LatitudeDeg) * coordinates.MetersPerDegree,
 		math.Remainder(
@@ -130,7 +142,7 @@ func (d *Driver) step(
 			d.blockedSince = time.Now()
 			d.logger.Info("navigation holding for path", "target", target)
 		}
-		if time.Since(d.blockedSince) >= 3*time.Second {
+		if time.Since(d.blockedSince) >= 6*time.Second {
 			d.logger.Warn("navigation path unavailable", "current", current, "goal", goal, "frame", f,
 				"mapCells", d.grid.cells, "mapOrigin", d.grid.origin, "width", d.grid.width, "height", d.grid.height)
 			return fmt.Errorf("coverage incomplete: %w", err)

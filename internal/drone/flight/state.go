@@ -48,7 +48,7 @@ func ObserveStableGround(ctx context.Context, states StateReader, before State, 
 		return nil
 	}
 	// Замедление симуляции не сокращает проверку IMU. Остановившиеся часы не дают вечного ожидания.
-	observeCtx, stop := context.WithTimeout(ctx, 5*duration)
+	observeCtx, stop := context.WithTimeout(ctx, 10*duration)
 	defer stop()
 	started, previousBoot := time.Now(), before.Position.BootTime
 	ticker := time.NewTicker(20 * time.Millisecond)

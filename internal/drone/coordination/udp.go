@@ -56,7 +56,7 @@ func (t *UDPTransport) Send(ctx context.Context, id uint8, message Message) erro
 	if len(data) > maxPacketSize {
 		return errors.New("coordination packet exceeds size limit")
 	}
-	deadline := time.Now().Add(100 * time.Millisecond)
+	deadline := time.Now().Add(200 * time.Millisecond)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
@@ -74,7 +74,7 @@ func (t *UDPTransport) Receive(ctx context.Context) (Message, error) {
 		if err := ctx.Err(); err != nil {
 			return Message{}, err
 		}
-		if err := t.conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+		if err := t.conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
 			return Message{}, err
 		}
 		n, source, err := t.conn.ReadFromUDPAddrPort(buffer)

@@ -32,7 +32,7 @@ func (c *ArmingController) SetMode(ctx context.Context, mode model.FlightMode) e
 
 // Takeoff запрашивает высоту относительно точки старта и ожидает принятия команды.
 func (c *ArmingController) Takeoff(ctx context.Context, altitudeM float64) error {
-	if altitudeM < 0.8 || altitudeM > 2 || altitudeM != altitudeM {
+	if altitudeM < flight.MinTargetAltitudeM || altitudeM > flight.MaxTargetAltitudeM || altitudeM != altitudeM {
 		return fmt.Errorf("takeoff altitude out of range: %g m", altitudeM)
 	}
 	return c.execute(ctx, common.MAV_CMD_NAV_TAKEOFF, func(p *pendingCommand, _ int) error {

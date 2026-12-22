@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -42,18 +43,24 @@ type MissionRunner struct {
 }
 
 type missionSession struct {
-	mu            sync.Mutex
-	status        coordination.Status
-	mission       PreparedMission
-	agent         *coordination.Agent
-	vehicle       Vehicle
-	marker        string
-	sensorSession string
+	mu             sync.Mutex
+	status         coordination.Status
+	mission        PreparedMission
+	agent          *coordination.Agent
+	vehicle        Vehicle
+	marker         string
+	sensorSession  string
+	coverage       *CoverageGrid
+	positions      route.PositionController
+	allowedArea    Area
+	logger         *slog.Logger
+	recovery       *RecoveryPlan
+	beforeRecovery *CoverageSummary
 }
 
 // Run проверяет задание, ожидает общую готовность и выполняет покрытие с подтверждённой посадкой.
 // Отказ лидера сохраняет текущий этап; потеря координации ограничена FailoverTimeout.
-func (r MissionRunner) Run(ctx context.Context) error {
+func (r MissionRunner) Run(ctx context.Context) (resultErr error) {
 	if r.Vehicle.Flight == nil || r.Vehicle.Arming == nil || r.Vehicle.Positions == nil || r.Vehicle.States == nil ||
 		r.Transport == nil || r.Store == nil || r.Logger == nil || r.StartMarker == "" {
 		return errors.New("coverage mission: missing dependency or start marker")
@@ -72,7 +79,47 @@ func (r MissionRunner) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	s := &missionSession{mission: m, agent: agent, vehicle: r.Vehicle, marker: r.StartMarker}
+	grid, err := NewCoverageGrid(m.Config.Area, m.Config.CellSizeM)
+	if err != nil {
+		return err
+	}
+	s := &missionSession{mission: m, agent: agent, vehicle: r.Vehicle, marker: r.StartMarker,
+		coverage: grid, allowedArea: m.Assignment.Area, logger: r.Logger}
+	if err := os.MkdirAll(filepath.Dir(r.StartMarker), 0700); err != nil {
+		return err
+	}
+	// Disk publication is independent of the browser and bounded to one snapshot per second.
+	// Stop the writer before writing the final report; no goroutine can replace final state.
+	progressCtx, stopProgress := context.WithCancel(context.Background())
+	progressDone := make(chan struct{})
+	go func() {
+		defer close(progressDone)
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-progressCtx.Done():
+				return
+			case <-ticker.C:
+				if err := writeCoverageReport(r.StartMarker+".progress.json", s.report()); err != nil {
+					r.Logger.Warn("coverage snapshot write failed", "error", err)
+				}
+			}
+		}
+	}()
+	defer func() {
+		stopProgress()
+		<-progressDone
+		report := s.report()
+		report.Complete = resultErr == nil
+		if resultErr != nil {
+			report.Error = resultErr.Error()
+		}
+		resultErr = errors.Join(resultErr, writeCoverageReport(r.StartMarker+".coverage.json", report))
+		r.Logger.Info("coverage summary", "systemId", r.SystemID, "coveredCells", report.Summary.CoveredCells,
+			"totalCells", report.Summary.TotalCells, "percent", report.Summary.Percent,
+			"complete", report.Complete, "report", r.StartMarker+".coverage.json")
+	}()
 	networkCtx, stopNetwork := context.WithCancel(context.Background())
 	flightCtx, stopFlight := context.WithCancelCause(ctx)
 	defer stopFlight(nil)
@@ -143,6 +190,7 @@ func (r MissionRunner) Run(ctx context.Context) error {
 		positions = navigator
 		s.sensorSession = frame.Session
 	}
+	s.positions = positions
 	if err := s.refresh(); err != nil {
 		return err
 	}
@@ -153,19 +201,24 @@ func (r MissionRunner) Run(ctx context.Context) error {
 		ticker := time.NewTicker(m.Config.Network.HeartbeatInterval / 2)
 		defer ticker.Stop()
 		lastQuorum := time.Now()
+		faultLogged := false
 		for {
 			select {
 			case <-monitorCtx.Done():
 				return
 			case <-ticker.C:
 				if err := s.refresh(); err != nil {
+					if !faultLogged {
+						r.Logger.Warn("coverage flight fault", "systemId", r.SystemID, "error", err)
+						faultLogged = true
+					}
 					stopFlight(err)
 				}
 				if agent.Snapshot().Quorum {
 					lastQuorum = time.Now()
 				}
 				s.mu.Lock()
-				flying := s.status.Started && !s.status.Done
+				flying := s.status.Started && !s.status.Landed
 				s.mu.Unlock()
 				if flying && time.Since(lastQuorum) > m.Config.FailoverTimeout {
 					err := errors.New("coverage quorum lost during flight")
@@ -183,6 +236,10 @@ func (r MissionRunner) Run(ctx context.Context) error {
 		s.status.Fault = shortFault(err)
 		s.mu.Unlock()
 		_ = s.refresh()
+		if m.Config.RecoverLanded && s.landed() {
+			// Подтверждённо севший агент остаётся источником свежего доказательства посадки.
+			_ = s.waitForCompletion(ctx)
+		}
 		// Сеть продолжает работать до завершения посадки внутри RunCoordinatedRouteCheck.
 		return errors.Join(err, context.Cause(flightCtx))
 	}
@@ -210,7 +267,9 @@ func (s *missionSession) refresh() error {
 	if s.mission.Config.Navigation.Enabled {
 		frame := s.vehicle.Sensors.Snapshot()
 		if !frame.Fresh(time.Now(), s.mission.Config.Navigation.SensorMaxAge) || frame.Session != s.sensorSession ||
-			frame.SystemID != s.mission.Config.Network.SystemID {
+			frame.SystemID != s.mission.Config.Network.SystemID || frame.Validate() != nil ||
+			math.Abs(frame.Pose.RollRad) > s.mission.Config.Navigation.MaxTiltRad ||
+			math.Abs(frame.Pose.PitchRad) > s.mission.Config.Navigation.MaxTiltRad {
 			s.status.Fault = "coverage lidar/sonar stream stale or restarted"
 			if frame != nil {
 				s.status.Fault = fmt.Sprintf("coverage sensor stream stale/restarted: sequence=%d age=%s",
@@ -224,19 +283,33 @@ func (s *missionSession) refresh() error {
 		p := state.Position
 		s.status.LatitudeDeg, s.status.LongitudeDeg, s.status.AltitudeM = p.LatitudeDeg, p.LongitudeDeg, p.RelativeAltitudeM
 		s.status.PositionValid, s.status.Armed, s.status.Mode = true, state.Armed, string(state.Mode)
-		if !inside(s.mission.mapPoint(p), s.mission.Assignment.Area, s.mission.Config.MinSeparationM/2) ||
+		if s.status.Landed && (state.Armed || !flight.OnGround(p) || math.Abs(p.RelativeAltitudeM) >= 0.15) {
+			s.status.PositionValid = false
+			s.status.Fault = "coverage confirmed ground state lost"
+		}
+		if !inside(s.mission.mapPoint(p), s.allowedArea, s.mission.Config.MinSeparationM/2) ||
 			p.RelativeAltitudeM > s.mission.Route.Flight.MaxAltitudeM || p.RelativeAltitudeM < -0.3 {
 			s.status.Fault = "coverage flight bounds exceeded"
 		}
 		if s.status.Started && s.status.Progress < s.mission.Config.Network.Stages && state.Mode == telemetry.ModeLand {
 			s.status.Fault = "coverage flight aborted before final stage"
 		}
+		if s.status.Started && s.status.Fault == "" && state.Armed && state.Mode == telemetry.ModeGuided &&
+			coordinates.Finite(p.RelativeAltitudeM) &&
+			math.Abs(p.RelativeAltitudeM-s.mission.Config.Coverage.AltitudeM) <= s.mission.Route.AltitudeToleranceM {
+			s.coverage.Observe(s.mission.mapPoint(p), s.mission.Config.Coverage.SwathWidthM)
+		}
 	} else {
+		if s.status.PositionValid {
+			s.logger.Warn("coverage telemetry rejected", "systemId", state.SystemID, "componentId", state.ComponentID,
+				"heartbeatAge", time.Since(state.LastHeartbeat), "position", state.Position, "servoOutputs", state.ServoOutputs)
+		}
 		s.status.PositionValid = false
 		s.status.Fault = "coverage telemetry stale or identity changed"
 	}
 	for _, peer := range s.agent.Snapshot().Peers {
-		if peer.SystemID == state.SystemID || !fresh || !peer.Status.PositionValid ||
+		if peer.SystemID == state.SystemID || !fresh || !peer.Status.PositionValid || s.status.Landed ||
+			peer.Status.Landed ||
 			time.Since(peer.ReceivedAt) >= s.mission.Config.Network.PeerTimeout {
 			continue
 		}
@@ -245,6 +318,7 @@ func (s *missionSession) refresh() error {
 			s.status.Fault = "coverage minimum separation violated"
 		}
 	}
+	s.status.Coverage = append([]byte(nil), s.coverage.Bits...)
 	s.status.Healthy, s.status.Ready = fresh && s.status.Fault == "", fresh && s.status.Fault == ""
 	if err := s.agent.Update(s.status); err != nil {
 		return err
@@ -253,6 +327,22 @@ func (s *missionSession) refresh() error {
 		return errors.New(s.status.Fault)
 	}
 	return nil
+}
+
+// Landed публикуется только из успешной процедуры LandAndConfirm, независимо от ошибки маршрута.
+func (s *missionSession) Landed() error {
+	s.mu.Lock()
+	s.status.Landed = true
+	s.mu.Unlock()
+	_ = s.refresh()
+	s.logger.Info("coverage landing confirmed", "systemId", s.mission.Config.Network.SystemID)
+	return nil
+}
+
+func (s *missionSession) landed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.status.Landed
 }
 
 // Failed исключает неисправный аппарат из лидерства до завершения независимой посадки.
@@ -265,6 +355,20 @@ func (s *missionSession) Failed(err error) {
 
 // Wait разрешает этап и ограничивает ожидание при смене лидера и потере большинства.
 func (s *missionSession) Wait(ctx context.Context, stage int) error {
+	s.mu.Lock()
+	plan := s.recovery
+	s.mu.Unlock()
+	if plan != nil {
+		proof := false
+		for _, peer := range s.agent.Snapshot().Peers {
+			if peer.SystemID == plan.FailedID {
+				proof = landingProof(peer, s.mission.Config.Network.PeerTimeout)
+			}
+		}
+		if !proof {
+			return errors.New("coverage incomplete: recovery landing proof expired")
+		}
+	}
 	waitCtx, cancel := context.WithTimeout(ctx, s.mission.Config.BarrierTimeout)
 	defer cancel()
 	done := make(chan error, 1)
@@ -344,7 +448,11 @@ func (s *missionSession) Reached(stage int) error {
 }
 
 func (s *missionSession) waitForCompletion(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, s.mission.Config.BarrierTimeout+s.mission.Route.Flight.LandingTimeout)
+	timeout := s.mission.Config.BarrierTimeout + s.mission.Route.Flight.LandingTimeout
+	if s.mission.Config.RecoverLanded {
+		timeout += time.Duration(s.mission.Config.Network.Stages) * s.mission.Config.BarrierTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	ticker := time.NewTicker(s.mission.Config.Network.HeartbeatInterval)
 	defer ticker.Stop()
@@ -359,6 +467,10 @@ func (s *missionSession) waitForCompletion(ctx context.Context) error {
 		}
 		for _, member := range s.mission.Config.Network.Peers {
 			peer, known := peers[member.SystemID]
+			if s.mission.Config.RecoverLanded && known && !peer.Status.Healthy &&
+				landingProof(peer, s.mission.Config.Network.PeerTimeout) {
+				continue
+			}
 			if !known || time.Since(peer.ReceivedAt) >= s.mission.Config.Network.PeerTimeout || !peer.Status.Healthy {
 				incomplete = append(incomplete, member.SystemID)
 			} else if !peer.Status.Done {
@@ -373,6 +485,14 @@ func (s *missionSession) waitForCompletion(ctx context.Context) error {
 			if time.Since(settled) >= s.mission.Config.Network.LeaseTimeout {
 				if len(incomplete) > 0 {
 					return fmt.Errorf("coverage incomplete: unavailable vehicles %v", incomplete)
+				}
+				summary := s.report().Summary
+				if summary.CoveredCells != summary.TotalCells {
+					return fmt.Errorf(
+						"coverage incomplete: %d of %d cells observed",
+						summary.CoveredCells,
+						summary.TotalCells,
+					)
 				}
 				return nil
 			}

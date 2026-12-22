@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -56,7 +57,7 @@ func TestUDPExchangeFiltersMalformedAndWrongSender(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := two.Receive(ctx)
-	if err != nil || got != packet {
+	if err != nil || !reflect.DeepEqual(got, packet) {
 		t.Fatalf("UDP exchange: %+v %v", got, err)
 	}
 	if err := one.Send(ctx, 9, packet); err == nil {

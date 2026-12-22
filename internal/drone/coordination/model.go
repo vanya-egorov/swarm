@@ -28,8 +28,8 @@ type Config struct {
 
 // DefaultConfig задаёт интервалы для локальной сети; адреса и задание заполняет вызывающий код.
 func DefaultConfig() Config {
-	return Config{HeartbeatInterval: 100 * time.Millisecond, LeaseTimeout: 500 * time.Millisecond,
-		ElectionMin: time.Second, ElectionMax: 2 * time.Second, PeerTimeout: 3 * time.Second}
+	return Config{HeartbeatInterval: 100 * time.Millisecond, LeaseTimeout: time.Second,
+		ElectionMin: 2 * time.Second, ElectionMax: 4 * time.Second, PeerTimeout: 6 * time.Second}
 }
 
 // Validate проверяет фиксированный состав группы и соотношения тайм-аутов.
@@ -65,12 +65,17 @@ type Status struct {
 	PositionValid, Armed                 bool
 	LatitudeDeg, LongitudeDeg, AltitudeM float64
 	Mode, Fault                          string
+	// Landed сохраняет факт подтверждения; PositionValid и Armed отражают текущее состояние.
+	Landed   bool
+	Coverage []byte
+	PlanID   string
 }
 
 func (s Status) validate(stages int) error {
 	if s.Progress < 0 || s.Progress > stages || (s.Progress > 0 && !s.Started) ||
 		(s.Done && (!s.Started || s.Progress != stages)) || len(s.Fault) > 256 || len(s.Mode) > 32 ||
-		(s.Healthy && s.Fault != "") || (s.Ready && !s.Healthy) {
+		(s.Healthy && s.Fault != "") || (s.Ready && !s.Healthy) || len(s.Coverage) > 512 || len(s.PlanID) > 64 ||
+		(s.Landed && !s.Started) {
 		return errors.New("invalid coordination status")
 	}
 	if !coordinates.Finite(s.LatitudeDeg) || !coordinates.Finite(s.LongitudeDeg) ||
@@ -78,6 +83,11 @@ func (s Status) validate(stages int) error {
 		return errors.New("invalid coordination position")
 	}
 	return nil
+}
+
+func (s Status) clone() Status {
+	s.Coverage = append([]byte(nil), s.Coverage...)
+	return s
 }
 
 // PeerState содержит последнее полученное состояние; возраст вычисляется по местным часам.

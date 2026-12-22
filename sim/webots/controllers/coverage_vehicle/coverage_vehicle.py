@@ -51,7 +51,7 @@ def main():
             try:
                 # One physics step per feedback exchange. Rendering must not build a queue
                 # of old motor commands that would destabilize the attitude controller.
-                deadline = time.monotonic() + 30
+                deadline = time.monotonic() + 60
                 if self.robot.step(self._timestep) == -1:
                     return
                 while True:
@@ -63,7 +63,7 @@ def main():
                     latest = latest_controls(channel, address, self.controls_struct_size, self.controls_struct_format)
                     if latest is None:
                         continue
-                    deadline = time.monotonic() + 2
+                    deadline = time.monotonic() + 4
                     self._handle_controls(latest)
                     if self.robot.step(self._timestep) == -1:
                         break

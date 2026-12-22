@@ -182,6 +182,26 @@ func TestGridMemoryAndNavigationLimits(t *testing.T) {
 	}
 }
 
+func TestDelayedSensorProfilePreservesStoppingEnvelope(t *testing.T) {
+	config := DefaultConfig()
+	config.SensorMaxAge = 3 * time.Second
+	config.MaxSpeedMS = 0.125
+	if err := config.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, speed := range []float64{0.25, 0.3, 0.4} {
+		fast := config
+		fast.MaxSpeedMS = speed
+		if fast.Validate() == nil {
+			t.Fatalf("accepted unsafe speed %v with delayed sensors", speed)
+		}
+	}
+	config.SensorMaxAge += time.Millisecond
+	if config.Validate() == nil {
+		t.Fatal("accepted sensor age beyond supported limit")
+	}
+}
+
 func TestFractionalBoundaryGoalRemainsReachable(t *testing.T) {
 	config := DefaultConfig()
 	g, err := NewGrid(Bounds{Min: Point{-1.6, -3.6}, Max: Point{7.6, 3.6}}, config)

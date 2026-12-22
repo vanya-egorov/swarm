@@ -1,4 +1,4 @@
-"""Prepare dry, aligned launches and a small mission in the existing village world."""
+"""Prepare dry launches and a 100 by 100 metre mission in the existing village world."""
 
 import json
 from pathlib import Path
@@ -9,8 +9,10 @@ import numpy as np
 from PIL import Image
 
 from .terrain import Terrain
+from .profiles import slow_simulation_profile
 
-OFFSETS = np.array([[0, 0], [12, 0], [24, 0]], dtype=float)
+AREA_SIDE_M = 100
+OFFSETS = np.array([[0, 0], [AREA_SIDE_M/3, 0], [2*AREA_SIDE_M/3, 0]], dtype=float)
 NUMBER = r"[-+\d.eE]+"
 ROOT = re.compile(r"(?m)^(?:Solid|SensorIris) \{")
 
@@ -77,7 +79,8 @@ def choose_launches(terrain, translation, image, boxes):
     candidates = candidates[np.argsort(np.linalg.norm(candidates+[12, 0], axis=1), kind="stable")]
     samples = np.array([(x, y) for x in np.linspace(-4.5, 4.5, 13) for y in np.linspace(-4.5, 4.5, 13)])
     for candidate in candidates:
-        low, high = candidate+[-6, -6], candidate+[30, 6]
+        low = candidate+[-AREA_SIDE_M/6, -AREA_SIDE_M/2]
+        high = candidate+[5*AREA_SIDE_M/6, AREA_SIDE_M/2]
         if not dry_rectangle(image, terrain, low-translation-2, high-translation+2):
             continue
         starts = candidate+OFFSETS
@@ -127,14 +130,15 @@ def prepare(world, mission_path):
     mission = {
         "RunID": f"village-{uuid.uuid4().hex}",
         "Origin": {"LatitudeDeg": -35.363261, "LongitudeDeg": 149.165237},
-        "Area": {"Min": {"NorthM": float(launch[0]-6), "EastM": float(-launch[1]-6)},
-                 "Max": {"NorthM": float(launch[0]+30), "EastM": float(-launch[1]+6)}},
-        "Coverage": {"SwathWidthM": 8, "LaneSpacingM": 4, "AltitudeM": 1.5, "Direction": 1},
-        "Navigation": {"Enabled": True, "SensorMaxAge": 500000000, "MaxSpeedMS": 0.4},
+        "Area": {"Min": {"NorthM": float(launch[0]-AREA_SIDE_M/6), "EastM": float(-launch[1]-AREA_SIDE_M/2)},
+                 "Max": {"NorthM": float(launch[0]+5*AREA_SIDE_M/6), "EastM": float(-launch[1]+AREA_SIDE_M/2)}},
+        "Coverage": {"SwathWidthM": 8, "LaneSpacingM": 4, "AltitudeM": 8, "Direction": 1},
+        "Navigation": {"Enabled": True},
         "Launches": [{"SystemID": i+1, "Position": {"NorthM": float(p[0]), "EastM": float(-p[1])}}
                      for i, p in enumerate(starts)],
         "Network": {"Peers": [{"SystemID": i, "Address": f"127.0.0.1:{14600+i}"} for i in range(1, 4)]},
     }
+    slow_simulation_profile(mission)
     result = {"startsWebots": starts.tolist(), "padTopsM": tops.tolist(), "mission": str(mission_path)}
     manifest_path = world.parent.parent / "village-manifest.json"
     manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else None

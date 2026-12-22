@@ -8,6 +8,12 @@ import (
 	"github.com/vanya-egorov/swarm/internal/drone/coordinates"
 )
 
+// MinTargetAltitudeM and MaxTargetAltitudeM bound supported SITL flight targets above home.
+const (
+	MinTargetAltitudeM = 0.8
+	MaxTargetAltitudeM = 8.0
+)
+
 // FlightCheckConfig ограничивает высоту, ожидания и длительность пробного полёта SITL.
 type FlightCheckConfig struct {
 	ReadyTimeout    time.Duration
@@ -25,11 +31,11 @@ type FlightCheckConfig struct {
 // DefaultFlightCheckConfig задаёт короткий полёт одного Iris на 1,5 метра.
 func DefaultFlightCheckConfig() FlightCheckConfig {
 	return FlightCheckConfig{
-		ReadyTimeout: 30 * time.Second, StableDuration: 20 * time.Second,
-		CommandTimeout: 10 * time.Second, ClimbTimeout: 25 * time.Second,
-		HoldDuration: 2 * time.Second, LandingTimeout: 60 * time.Second,
-		TelemetryMaxAge: 5 * time.Second, TargetAltitudeM: 1.5,
-		MaxAltitudeM: 2.5, MaxDistanceM: 5,
+		ReadyTimeout: 60 * time.Second, StableDuration: 20 * time.Second,
+		CommandTimeout: 20 * time.Second, ClimbTimeout: 50 * time.Second,
+		HoldDuration: 2 * time.Second, LandingTimeout: 120 * time.Second,
+		TelemetryMaxAge: 10 * time.Second, TargetAltitudeM: 1.5,
+		MaxAltitudeM: 9, MaxDistanceM: 5,
 	}
 }
 
@@ -39,7 +45,7 @@ func (c FlightCheckConfig) Validate() error {
 		c.HoldDuration < 0 || c.LandingTimeout <= 0 || c.TelemetryMaxAge <= 0 {
 		return errors.New("invalid flight timing")
 	}
-	if !coordinates.Finite(c.TargetAltitudeM) || c.TargetAltitudeM < 0.8 || c.TargetAltitudeM > 2 {
+	if !coordinates.Finite(c.TargetAltitudeM) || c.TargetAltitudeM < MinTargetAltitudeM || c.TargetAltitudeM > MaxTargetAltitudeM {
 		return fmt.Errorf("invalid target altitude: %g m", c.TargetAltitudeM)
 	}
 	if !coordinates.Finite(c.MaxAltitudeM) || c.MaxAltitudeM <= c.TargetAltitudeM {

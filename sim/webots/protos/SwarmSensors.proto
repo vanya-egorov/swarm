@@ -52,6 +52,20 @@ PROTO SwarmSensors [] {
         maxRange 12
         projection "planar"
       }
+      # Нижний лидар, оптическая ось направлена вниз, квадратная проекция.
+      Lidar {
+        translation 0 0 -0.04
+        rotation 0 1 0 1.5707963267948966
+        name "coverage terrain"
+        horizontalResolution 22
+        numberOfLayers 22
+        fieldOfView 2.4
+        verticalFieldOfView 2.4
+        near 0.01
+        minRange 0.10
+        maxRange 40
+        projection "planar"
+      }
       DistanceSensor {
         translation 0.3 0 0
         name "coverage sonar 0"
@@ -130,7 +144,7 @@ PROTO SwarmSensors [] {
         type "sonar"
         numberOfRays 7
         aperture 0.35
-        lookupTable [ 0 0 0, 6 6 0 ]
+        lookupTable [ 0 0 0, 12 12 0 ]
       }
       DistanceSensor {
         translation 0 0 -0.04
@@ -139,7 +153,7 @@ PROTO SwarmSensors [] {
         type "sonar"
         numberOfRays 7
         aperture 0.35
-        lookupTable [ 0 0 0, 6 6 0 ]
+        lookupTable [ 0 0 0, 12 12 0 ]
       }
     ]
   }

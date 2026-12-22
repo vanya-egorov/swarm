@@ -23,9 +23,9 @@ type ArmCheckConfig struct {
 // DefaultArmCheckConfig возвращает настройки наземной проверки одного Iris.
 func DefaultArmCheckConfig() ArmCheckConfig {
 	return ArmCheckConfig{
-		ReadyTimeout: 30 * time.Second, StabilizationDuration: 20 * time.Second,
-		CommandTimeout: 10 * time.Second, ObservationTimeout: 5 * time.Second,
-		HeartbeatMaxAge: 5 * time.Second, HoldDuration: 8 * time.Second,
+		ReadyTimeout: 60 * time.Second, StabilizationDuration: 20 * time.Second,
+		CommandTimeout: 20 * time.Second, ObservationTimeout: 10 * time.Second,
+		HeartbeatMaxAge: 10 * time.Second, HoldDuration: 8 * time.Second,
 	}
 }
 
@@ -177,8 +177,9 @@ func RunFlightCheckTask(
 	logger *slog.Logger,
 	config FlightCheckConfig,
 	task func(State) error,
+	landed ...func() error,
 ) error {
-	return runFlightCheck(ctx, flight, arming, states, logger, config, task)
+	return runFlightCheck(ctx, flight, arming, states, logger, config, task, landed...)
 }
 
 // runFlightCheck выполняет дополнительную задачу после подъёма с общей процедурой посадки.
@@ -190,6 +191,7 @@ func runFlightCheck(
 	logger *slog.Logger,
 	config FlightCheckConfig,
 	task func(State) error,
+	landed ...func() error,
 ) (resultErr error) {
 	if flight == nil || arming == nil || states == nil || logger == nil {
 		return fmt.Errorf("flight check: missing dependency")
@@ -230,6 +232,10 @@ func runFlightCheck(
 		defer cancel()
 		if err := LandAndConfirm(cleanupCtx, flight, arming, states, before, config, logger); err != nil {
 			resultErr = errors.Join(resultErr, fmt.Errorf("landing: %w", err))
+			return
+		}
+		for _, notify := range landed {
+			resultErr = errors.Join(resultErr, notify())
 		}
 	}()
 	if err := RunCommand(ctx, config.CommandTimeout, func(commandCtx context.Context) error { return arming.SetArmed(commandCtx, true) }); err != nil {

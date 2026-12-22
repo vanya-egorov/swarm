@@ -14,6 +14,7 @@ import (
 
 	"github.com/vanya-egorov/swarm/internal/drone/coordination"
 	"github.com/vanya-egorov/swarm/internal/drone/coverageMap"
+	"github.com/vanya-egorov/swarm/internal/drone/pointcloud"
 	"github.com/vanya-egorov/swarm/internal/drone/sensors"
 	"github.com/vanya-egorov/swarm/internal/drone/telemetry"
 	mavcommand "github.com/vanya-egorov/swarm/internal/mavlink/command"
@@ -79,6 +80,13 @@ func runCoverageCheck(ctx context.Context, path, stateDir, address string, syste
 			return fmt.Errorf("sensor bridge: %w", err)
 		}
 		defer func() { _ = sensorReader.Close() }()
+	}
+	if mode := os.Getenv("SWARM_CLOUD"); mode != "" {
+		stopCloud, err := startCloud(mode, prepared.Config, source, sensorReader, logger, pointcloud.Port)
+		if err != nil {
+			return err
+		}
+		defer stopCloud()
 	}
 	statePath := filepath.Join(stateDir, fmt.Sprintf("%s-%d.json", prepared.Config.Network.ClusterID, systemID))
 	runner := coverageMap.MissionRunner{Config: config, SystemID: systemID, Transport: transport,

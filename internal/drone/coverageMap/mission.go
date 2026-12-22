@@ -35,6 +35,9 @@ type MissionConfig struct {
 	Network                         coordination.Config
 	Route                           route.RouteCheckConfig
 	Navigation                      navigation.Config
+	CellSizeM                       float64
+	MaxLegLengthM                   float64
+	RecoverLanded                   bool
 	MinSeparationM                  float64
 	FailoverTimeout, BarrierTimeout time.Duration
 }
@@ -47,8 +50,9 @@ func DefaultMissionConfig() MissionConfig {
 		Navigation:      navigation.DefaultConfig(),
 		Route:           route.DefaultRouteCheckConfig(),
 		MinSeparationM:  4,
-		FailoverTimeout: 6 * time.Second,
-		BarrierTimeout:  40 * time.Second,
+		CellSizeM:       1,
+		FailoverTimeout: 12 * time.Second,
+		BarrierTimeout:  120 * time.Second,
 	}
 }
 
@@ -58,13 +62,19 @@ type PreparedMission struct {
 	Assignment     Assignment
 	Route          route.RouteCheckConfig
 	ExpectedLaunch route.PositionTarget
+	Assignments    []Assignment
+	PrimaryStages  int
 }
 
 // PrepareMission проверяет маршруты всех участников до открытия сети и любых полётных команд.
 // Короткие маршруты дополнены удержанием последней точки для общих барьеров.
 func PrepareMission(config MissionConfig, systemID uint8) (PreparedMission, error) {
+	if _, err := NewCoverageGrid(config.Area, config.CellSizeM); err != nil {
+		return PreparedMission{}, err
+	}
 	if config.RunID == "" || len(config.RunID) > 64 || !coordinates.Finite(config.MinSeparationM) ||
 		config.MinSeparationM <= 0 ||
+		!coordinates.Finite(config.MaxLegLengthM) || config.MaxLegLengthM < 0 ||
 		config.FailoverTimeout <= config.Network.PeerTimeout+config.Network.ElectionMax ||
 		config.BarrierTimeout <= config.Route.WaypointTimeout+config.FailoverTimeout {
 		return PreparedMission{}, errors.New("invalid mission identity, separation or timing")
@@ -121,10 +131,54 @@ func PrepareMission(config MissionConfig, systemID uint8) (PreparedMission, erro
 		return PreparedMission{}, errors.New("one launch per member required")
 	}
 	length := 0
-	for _, a := range assignments {
-		length = max(length, len(a.Waypoints))
+	for i, a := range assignments {
+		if config.MaxLegLengthM > 0 {
+			for _, launch := range config.Launches {
+				if launch.SystemID == a.SystemID {
+					assignments[i].Waypoints, err = subdivideWaypoints(launch.Position, a.Waypoints, config.MaxLegLengthM)
+					if err != nil {
+						return PreparedMission{}, err
+					}
+				}
+			}
+		}
+		length = max(length, len(assignments[i].Waypoints))
 	}
 	config.Network.SystemID, config.Network.Stages = systemID, length+1
+	if config.RecoverLanded {
+		if len(assignments) != 3 || length < 2 {
+			return PreparedMission{}, errors.New("landed recovery requires three vehicles and at least two waypoints")
+		}
+		config.Network.Stages += 2 * recoveryStageSlots(config, length)
+		// Оба соседа должны достичь любой точки средней полосы в исходных пределах полёта.
+		for _, assignment := range assignments {
+			if assignment.SystemID == assignments[1].SystemID {
+				continue
+			}
+			var launch Point
+			for _, l := range config.Launches {
+				if l.SystemID == assignment.SystemID {
+					launch = l.Position
+				}
+			}
+			points, err := assignments[1].WaypointsFrom(launch)
+			if err != nil {
+				return PreparedMission{}, err
+			}
+			check := config.Route
+			check.Waypoints = points
+			if err := check.Validate(); err != nil {
+				return PreparedMission{}, fmt.Errorf("recovery vehicle %d: %w", assignment.SystemID, err)
+			}
+			if config.Navigation.Enabled {
+				area := combinedArea(assignment.Area, assignments[1].Area)
+				margin := config.MinSeparationM/2 + config.Route.HorizontalToleranceM
+				if _, err := navigation.NewGrid(localBounds(area, launch, margin), config.Navigation); err != nil {
+					return PreparedMission{}, fmt.Errorf("recovery vehicle %d navigation: %w", assignment.SystemID, err)
+				}
+			}
+		}
+	}
 	// Локальный ID не входит в общий отпечаток задания.
 	config.Network.ClusterID, config.Network.SystemID = "", 0
 	config.Route.Waypoints = nil
@@ -210,6 +264,8 @@ func PrepareMission(config MissionConfig, systemID uint8) (PreparedMission, erro
 				Assignment:     assignment,
 				Route:          routeConfig,
 				ExpectedLaunch: launchTarget[0],
+				Assignments:    assignments,
+				PrimaryStages:  length + 1,
 			}
 		}
 	}
@@ -222,8 +278,31 @@ func inside(point Point, area Area, margin float64) bool {
 		point.EastM >= area.Min.EastM+margin && point.EastM <= area.Max.EastM-margin
 }
 
+func combinedArea(a, b Area) Area {
+	return Area{Min: Point{math.Min(a.Min.NorthM, b.Min.NorthM), math.Min(a.Min.EastM, b.Min.EastM)},
+		Max: Point{math.Max(a.Max.NorthM, b.Max.NorthM), math.Max(a.Max.EastM, b.Max.EastM)}}
+}
+
+func localBounds(area Area, launch Point, margin float64) navigation.Bounds {
+	return navigation.Bounds{
+		Min: navigation.Point{
+			NorthM: area.Min.NorthM - launch.NorthM + margin,
+			EastM:  area.Min.EastM - launch.EastM + margin,
+		},
+		Max: navigation.Point{
+			NorthM: area.Max.NorthM - launch.NorthM - margin,
+			EastM:  area.Max.EastM - launch.EastM - margin,
+		},
+	}
+}
+
 func (m PreparedMission) mapPoint(p *telemetry.Position) Point {
-	return Point{NorthM: (p.LatitudeDeg - m.Config.Origin.LatitudeDeg) * coordinates.MetersPerDegree,
-		EastM: math.Remainder(p.LongitudeDeg-m.Config.Origin.LongitudeDeg, 360) * coordinates.MetersPerDegree *
-			math.Cos(m.Config.Origin.LatitudeDeg*math.Pi/180)}
+	return m.Config.Origin.Project(p)
+}
+
+// Project переводит GPS всех участников в одну локальную систему миссии.
+func (origin MapOrigin) Project(p *telemetry.Position) Point {
+	return Point{NorthM: (p.LatitudeDeg - origin.LatitudeDeg) * coordinates.MetersPerDegree,
+		EastM: math.Remainder(p.LongitudeDeg-origin.LongitudeDeg, 360) * coordinates.MetersPerDegree *
+			math.Cos(origin.LatitudeDeg*math.Pi/180)}
 }

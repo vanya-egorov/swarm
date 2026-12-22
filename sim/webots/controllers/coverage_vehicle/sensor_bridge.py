@@ -1,8 +1,10 @@
 """Read real Webots devices on the SITL stepping thread and publish one atomic frame."""
 
+import base64
 import json
 import math
 import socket
+import struct
 import uuid
 
 
@@ -21,6 +23,10 @@ class SensorBridge:
             raise RuntimeError("SensorIris with lidar and ten sonars is required")
         for device in self.lidars:
             device.enable(period)
+        self.terrain = robot.getDevice("coverage terrain")
+        if self.terrain is None or (self.terrain.getHorizontalResolution(), self.terrain.getNumberOfLayers()) != (22, 22):
+            raise RuntimeError("Expected 22x22 terrain lidar. Run make village-sensors")
+        self.terrain.enable(period)
         self.columns = []
         for sector, device in enumerate(self.lidars):
             width = device.getHorizontalResolution()
@@ -70,8 +76,14 @@ class SensorBridge:
                 "ForwardM": 0.3 * math.cos(bearing) if i < 8 else 0,
                 "RightM": 0.3 * math.sin(bearing) if i < 8 else 0,
                 "UpM": 0.15 if i == 8 else -0.04 if i == 9 else 0,
-                "RangeM": distance, "MaxRangeM": 6,
+                "RangeM": distance, "MaxRangeM": 6 if i < 8 else 12,
             })
+        # Глубина вдоль оси камеры в мм. Ноль означает отсутствие отражения.
+        depths = self.terrain.getRangeImage()
+        terrain = ""
+        if depths and len(depths) == 22 * 22:
+            mm = [round(d * 1000) if 0.1 <= d < 40 else 0 for d in depths]
+            terrain = base64.b64encode(struct.pack("<484H", *mm)).decode("ascii")
         self.sequence += 1
         self.last_time = now
         return {
@@ -85,7 +97,7 @@ class SensorBridge:
                       "VerticalFOVRad": self.lidar.getVerticalFov(), "HeightM": 0.18,
                       "BearingsRad": [round(angle, 6) for angle, _, _, _ in self.columns],
                       "RangesM": encoded_ranges},
-            "Sonars": sonars,
+            "Sonars": sonars, "TerrainMM": terrain,
         }
 
     def publish(self):
@@ -93,6 +105,10 @@ class SensorBridge:
         if frame is None:
             return
         packet = json.dumps(frame, allow_nan=False, separators=(",", ":")).encode()
+        if len(packet) > 8192:
+            # Приоритет у навигации. Убираем только данные картографирования.
+            frame.pop("TerrainMM")
+            packet = json.dumps(frame, allow_nan=False, separators=(",", ":")).encode()
         if len(packet) > 8192:
             if not self.warned_packet:
                 print(f"sensor packet too large: {len(packet)} bytes", flush=True)

@@ -212,6 +212,14 @@ func (e *engine) handle(now time.Time, m Message) ([]delivery, error) {
 		}
 	}
 	previous := e.peers[m.From].Status
+	// Измеренное ранее покрытие сохраняется даже при перезапуске исполнителя.
+	if len(previous.Coverage) > 0 && (len(m.Status.Coverage) == 0 || len(m.Status.Coverage) == len(previous.Coverage)) {
+		bits := append([]byte(nil), previous.Coverage...)
+		for i, value := range m.Status.Coverage {
+			bits[i] |= value
+		}
+		m.Status.Coverage = bits
+	}
 	if m.Status.Progress < previous.Progress || (previous.Started && !m.Status.Started) {
 		// Перезапущенный исполнитель не может откатить уже подтверждённый прогресс.
 		m.Status.Healthy, m.Status.Ready = false, false

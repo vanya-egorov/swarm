@@ -139,7 +139,7 @@ func TestRouteCheck(t *testing.T) {
 	}
 }
 func TestRouteValidationBeforeCommands(t *testing.T) {
-	for _, p := range []Waypoint{{6, 0, 1.5}, {0, 0, 3}, {math.NaN(), 0, 1.5}, {0, math.Inf(1), 1.5}} {
+	for _, p := range []Waypoint{{6, 0, 1.5}, {0, 0, 8.01}, {math.NaN(), 0, 1.5}, {0, math.Inf(1), 1.5}} {
 		f := &routeFake{mode: ModeStabilize}
 		c := routeTestConfig()
 		c.Waypoints = []Waypoint{p}

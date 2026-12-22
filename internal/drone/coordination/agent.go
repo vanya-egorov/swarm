@@ -46,10 +46,11 @@ func (a *Agent) Update(status Status) error {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if status.Progress < a.local.Progress || (a.local.Started && !status.Started) || (a.local.Done && !status.Done) {
+	if status.Progress < a.local.Progress || (a.local.Started && !status.Started) || (a.local.Done && !status.Done) ||
+		(a.local.Landed && !status.Landed) || (a.local.PlanID != "" && status.PlanID != a.local.PlanID) {
 		return errors.New("local coordination progress cannot regress")
 	}
-	a.local = status
+	a.local = status.clone()
 	return nil
 }
 
@@ -62,6 +63,9 @@ func (a *Agent) Snapshot() Snapshot {
 		s.Quorum, s.Release = false, 0
 	}
 	s.Peers = append([]PeerState(nil), s.Peers...)
+	for i := range s.Peers {
+		s.Peers[i].Status = s.Peers[i].Status.clone()
+	}
 	return s
 }
 

@@ -15,11 +15,11 @@ type Config struct {
 	MaxCells                                                                                                         int
 }
 
-// DefaultConfig задаёт движение до 0,5 м/с с запасом вокруг корпуса Iris.
+// DefaultConfig задаёт движение до 0,4 м/с с запасом вокруг корпуса Iris.
 func DefaultConfig() Config {
-	return Config{Enabled: true, ResolutionM: 0.25, ClearanceM: 0.9, LookaheadM: 0.5, MaxSpeedMS: 0.5, BrakeMS2: 0.5,
+	return Config{Enabled: true, ResolutionM: 0.25, ClearanceM: 0.9, LookaheadM: 0.5, MaxSpeedMS: 0.4, BrakeMS2: 0.5,
 		VerticalBandM: 0.5, EmergencyM: 0.5, PoseToleranceM: 0.6, MaxTiltRad: 0.35,
-		SensorMaxAge: 300 * time.Millisecond, UpdateInterval: 100 * time.Millisecond, MaxCells: 250000}
+		SensorMaxAge: 600 * time.Millisecond, UpdateInterval: 100 * time.Millisecond, MaxCells: 250000}
 }
 
 func finite(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
@@ -32,7 +32,7 @@ func (c Config) Validate() error {
 		}
 	}
 	if c.ResolutionM < 0.1 || c.ResolutionM > 1 || c.LookaheadM < c.ResolutionM || c.LookaheadM > c.ClearanceM ||
-		c.MaxSpeedMS > 1 || c.MaxTiltRad > 0.5 || c.SensorMaxAge < 50*time.Millisecond || c.SensorMaxAge > time.Second ||
+		c.MaxSpeedMS > 1 || c.MaxTiltRad > 0.5 || c.SensorMaxAge < 50*time.Millisecond || c.SensorMaxAge > 3*time.Second ||
 		c.UpdateInterval < 20*time.Millisecond || c.UpdateInterval > c.SensorMaxAge/2 || c.MaxCells < 100 || c.MaxCells > 250000 {
 		return errors.New("navigation limits outside supported range")
 	}
